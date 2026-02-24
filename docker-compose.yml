@@ -45,8 +45,11 @@ services:
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_API_BASE: ${DEEPSEEK_API_BASE:-}
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-}
+      RUN_OUTPUT_DIR: ${RUN_OUTPUT_DIR:-/workspace_outputs}
     ports:
       - "${API_PORT:-18000}:8000"
+    volumes:
+      - ./run_outputs:/workspace_outputs
     command: >
       sh -lc "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
 

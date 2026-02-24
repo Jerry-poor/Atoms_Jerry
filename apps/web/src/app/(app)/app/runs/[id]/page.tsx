@@ -4,15 +4,9 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 
-import type { Artifact } from "@atoms/shared";
+import type { Artifact, SandboxExecuteResponse } from "@atoms/shared";
 
 import { AppTopNav } from "@/components/top-nav";
-import {
-  Accordion,
-  AccordionContent,
-  AccordionItem,
-  AccordionTrigger,
-} from "@/components/ui/accordion";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -23,6 +17,8 @@ import {
   useRunArtifacts,
   useRunCheckpoints,
   useRunEvents,
+  useSandboxExecute,
+  useSubmitPlanReview,
 } from "@/lib/runs";
 
 type StreamEvent = {
@@ -31,6 +27,45 @@ type StreamEvent = {
   message: string;
   data?: unknown;
   created_at: string;
+};
+
+type ReviewTodoItem = {
+  type?: string;
+  priority?: string;
+  file?: string;
+  line_hint?: string;
+  requirement?: string;
+  task?: string;
+  status?: string;
+};
+type TodoFilter = "all" | "blocker_major" | "plan" | "minor";
+
+type NodeCheckpoint = {
+  seq: number;
+  node: string;
+  created_at: string;
+  state: unknown;
+};
+
+type SessionNodeItem = {
+  node: string;
+  index: number;
+  status: "running" | "done" | "pending";
+  outputs: string[];
+  latestOutput: string;
+  previewLine: string;
+  checkpoint: NodeCheckpoint | null;
+};
+
+type SessionRoleKey = "planner" | "engineer" | "reviewer" | "orchestration" | "other";
+
+type SessionRoleGroup = {
+  key: SessionRoleKey;
+  label: string;
+  items: SessionNodeItem[];
+  total: number;
+  done: number;
+  running: number;
 };
 
 function fmtTime(iso: string) {
@@ -58,6 +93,10 @@ function titleForNode(node: string) {
   const map: Record<string, string> = {
     init: "初始化",
     rule_node: "规则裁决",
+    plan_planner: "计划",
+    plan_gate: "计划审核",
+    plan_apply: "计划应用",
+    plan_revise_team: "重新规划",
     team_router: "路由",
     team_lead: "团队领导",
     seo_expert: "SEO 专家",
@@ -65,12 +104,60 @@ function titleForNode(node: string) {
     architect: "架构师",
     task_view: "任务视图",
     engineer: "工程师",
+    engineer_anchor_core: "工程师-锚点1",
+    engineer_anchor_feature: "工程师-锚点2",
+    engineer_anchor_integrate: "工程师-锚点3",
     engineer_solo: "工程师",
+    reviewer: "审查者",
+    reviewer_solo: "审查者",
     data_analyst: "数据分析师",
     deep_researcher: "深度研究员",
     team_finalize: "汇总",
   };
   return map[node] ?? node;
+}
+
+function sessionRoleKeyForNode(node: string): SessionRoleKey {
+  const n = (node || "").trim();
+  const planner = new Set(["plan_planner", "plan_gate", "plan_apply", "plan_revise_team", "architect", "task_view"]);
+  const engineer = new Set(["engineer", "engineer_solo", "engineer_anchor_core", "engineer_anchor_feature", "engineer_anchor_integrate"]);
+  const reviewer = new Set(["reviewer", "reviewer_solo"]);
+  const orchestration = new Set(["init", "rule_node", "team_router", "team_lead", "seo_expert", "product_manager", "data_analyst", "deep_researcher", "team_finalize"]);
+  if (planner.has(n)) return "planner";
+  if (engineer.has(n)) return "engineer";
+  if (reviewer.has(n)) return "reviewer";
+  if (orchestration.has(n)) return "orchestration";
+  return "other";
+}
+
+function sessionRoleLabel(key: SessionRoleKey) {
+  if (key === "planner") return "规划助手";
+  if (key === "engineer") return "工程助手";
+  if (key === "reviewer") return "审查助手";
+  if (key === "orchestration") return "协同助手";
+  return "其他助手";
+}
+
+function nodeStatusText(status: SessionNodeItem["status"]) {
+  if (status === "running") return "running";
+  if (status === "done") return "done";
+  return "pending";
+}
+
+function nodeStatusBadgeClass(status: SessionNodeItem["status"]) {
+  if (status === "running") {
+    return "rounded-full bg-foreground px-2 py-0.5 text-[10px] font-medium text-background";
+  }
+  if (status === "done") {
+    return "rounded-full border bg-background px-2 py-0.5 text-[10px] font-medium";
+  }
+  return "rounded-full border bg-muted/30 px-2 py-0.5 text-[10px] font-medium text-muted-foreground";
+}
+
+function nodeStatusDotClass(status: SessionNodeItem["status"]) {
+  if (status === "running") return "inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500";
+  if (status === "done") return "inline-flex h-2.5 w-2.5 rounded-full bg-foreground";
+  return "inline-flex h-2.5 w-2.5 rounded-full bg-muted-foreground/40";
 }
 
 function mimeFromPath(p: string) {
@@ -84,7 +171,13 @@ function mimeFromPath(p: string) {
 }
 
 function isMetaArtifact(a: Artifact) {
-  return a.name === "final_output.json" || a.name === "files_manifest.json";
+  return (
+    a.name === "final_output.json" ||
+    a.name === "files_manifest.json" ||
+    a.name === "plan_review.json" ||
+    a.name === "plan_review_action.json" ||
+    a.name === "task_anchor_plan.json"
+  );
 }
 
 function normalizeNewlines(text: string) {
@@ -206,6 +299,7 @@ export default function RunDetailPage() {
   const [copied, setCopied] = useState(false);
   const nodeListRef = useRef<HTMLDivElement | null>(null);
   const [openNode, setOpenNode] = useState<string>("");
+  const [openRoleGroup, setOpenRoleGroup] = useState<SessionRoleKey | "">("");
   const [autoFollow, setAutoFollow] = useState(true);
   const [showMeta, setShowMeta] = useState(false);
   const [fileQuery, setFileQuery] = useState("");
@@ -214,12 +308,26 @@ export default function RunDetailPage() {
   const polledEvents = useRunEvents(runId);
   const checkpoints = useRunCheckpoints(runId);
   const [ctlPending, setCtlPending] = useState(false);
+  const sandboxExec = useSandboxExecute(runId);
+  const [interpLang, setInterpLang] = useState("python");
+  const [interpTimeout, setInterpTimeout] = useState(8);
+  const [interpCode, setInterpCode] = useState("");
+  const [interpStdin, setInterpStdin] = useState("");
+  const [interpResult, setInterpResult] = useState<SandboxExecuteResponse | null>(null);
+  const [interpError, setInterpError] = useState("");
+  const [todoFilter, setTodoFilter] = useState<TodoFilter>("all");
+  const [todoCopied, setTodoCopied] = useState(false);
+  const submitPlanReview = useSubmitPlanReview(runId);
+  const [planFeedback, setPlanFeedback] = useState("");
+  const [planReviewError, setPlanReviewError] = useState("");
+  const [planReviewCopied, setPlanReviewCopied] = useState(false);
 
   useEffect(() => {
     if (!runId) return;
     setStreamEvents([]);
     setDone(null);
     setOpenNode("");
+    setOpenRoleGroup("");
     setSelectedLivePath("");
 
     const es = new EventSource(`/api/runs/${runId}/stream`);
@@ -261,6 +369,14 @@ export default function RunDetailPage() {
   }, [autoFollow, streamEvents.length, checkpoints.data?.checkpoints.length]);
 
   const allArtifacts = useMemo(() => arts.data?.artifacts ?? [], [arts.data?.artifacts]);
+  const planReviewArtifact = useMemo(() => {
+    for (let i = allArtifacts.length - 1; i >= 0; i -= 1) {
+      const a = allArtifacts[i];
+      if (a && a.name === "plan_review.json") return a;
+    }
+    return null;
+  }, [allArtifacts]);
+  const planReviewDetail = useRunArtifact(runId, planReviewArtifact?.id ?? "");
   const codeArtifacts = useMemo(() => {
     const q = fileQuery.trim().toLowerCase();
     const list = allArtifacts.filter((a) => !isMetaArtifact(a));
@@ -322,10 +438,97 @@ export default function RunDetailPage() {
     );
   }, [polledEvents.data?.events, streamEvents]);
 
+  const planReviewText = useMemo(() => {
+    const j = planReviewDetail.data?.content_json ?? null;
+    if (j) return JSON.stringify(j, null, 2);
+    const t = planReviewDetail.data?.content_text ?? "";
+    return t || "";
+  }, [planReviewDetail.data?.content_json, planReviewDetail.data?.content_text]);
+
   const checkpointList = useMemo(
     () => checkpoints.data?.checkpoints ?? [],
     [checkpoints.data?.checkpoints],
   );
+
+  const reviewTodos = useMemo(() => {
+    for (let i = checkpointList.length - 1; i >= 0; i -= 1) {
+      const st = checkpointList[i]?.state as unknown;
+      if (!st || typeof st !== "object") continue;
+      const review = (st as { review?: unknown }).review;
+      if (!review || typeof review !== "object") continue;
+      const items = (review as { todo_items?: unknown }).todo_items;
+      if (!Array.isArray(items) || items.length === 0) continue;
+      const out: ReviewTodoItem[] = [];
+      for (const it of items) {
+        if (!it || typeof it !== "object") continue;
+        out.push({
+          type: String((it as { type?: unknown }).type ?? ""),
+          priority: String((it as { priority?: unknown }).priority ?? ""),
+          file: String((it as { file?: unknown }).file ?? ""),
+          line_hint: String((it as { line_hint?: unknown }).line_hint ?? ""),
+          requirement: String((it as { requirement?: unknown }).requirement ?? ""),
+          task: String((it as { task?: unknown }).task ?? ""),
+          status: String((it as { status?: unknown }).status ?? ""),
+        });
+      }
+      if (out.length > 0) return out;
+    }
+    return [] as ReviewTodoItem[];
+  }, [checkpointList]);
+
+  const filteredReviewTodos = useMemo(() => {
+    function isBlockerMajor(it: ReviewTodoItem) {
+      const p = (it.priority || "").toLowerCase();
+      return p === "blocker" || p === "major";
+    }
+    function isMinor(it: ReviewTodoItem) {
+      const p = (it.priority || "").toLowerCase();
+      return p === "minor";
+    }
+    function rank(it: ReviewTodoItem) {
+      const p = (it.priority || "").toLowerCase();
+      if (p === "blocker") return 0;
+      if (p === "major") return 1;
+      if (p === "minor") return 2;
+      if (p === "nit") return 3;
+      return 4;
+    }
+    const list = [...reviewTodos];
+    const filtered = list.filter((it) => {
+      if (todoFilter === "all") return true;
+      if (todoFilter === "blocker_major") return isBlockerMajor(it);
+      if (todoFilter === "plan") return it.type === "plan";
+      if (todoFilter === "minor") return isMinor(it);
+      return true;
+    });
+    filtered.sort((a, b) => rank(a) - rank(b));
+    return filtered;
+  }, [reviewTodos, todoFilter]);
+
+  const todoFixPrompt = useMemo(() => {
+    const items = filteredReviewTodos.slice(0, 30);
+    const lines = items.map((it, idx) => {
+      const pri = (it.priority || "minor").toLowerCase();
+      const kind = it.type === "plan" ? "plan" : "issue";
+      const where = it.type === "issue" ? `${it.file || "-"} ${it.line_hint ? `(${it.line_hint})` : ""}`.trim() : "";
+      const req = it.type === "plan" && it.requirement ? ` requirement=${it.requirement}` : "";
+      return `${idx + 1}. [${pri}] ${kind}${where ? ` @ ${where}` : ""}${req}\n${it.task || "Pending action"}`;
+    });
+    return [
+      "请根据以下 Reviewer TODO 修复代码，必须满足用户计划要求。",
+      "",
+      "用户原始需求：",
+      run.data?.input || "",
+      "",
+      "待修复列表：",
+      ...lines,
+      "",
+      "输出要求：",
+      "1) 优先解决 blocker/major 和 plan 缺口。",
+      "2) 不引入无关改动。",
+      "3) 给出修改后的完整文件内容。",
+    ].join("\n");
+  }, [filteredReviewTodos, run.data?.input]);
 
   const liveFiles = useMemo(() => {
     for (let i = checkpointList.length - 1; i >= 0; i -= 1) {
@@ -355,6 +558,21 @@ export default function RunDetailPage() {
     }
   }, [liveFiles, selectedArtifactId, selectedLivePath]);
 
+  const selectedText = useMemo(() => {
+    const live = liveFiles.find((f) => f.path === selectedLivePath) ?? null;
+    if (live) return live.content;
+    if (artifactDetail.data?.content_text) return artifactDetail.data.content_text;
+    if (artifactDetail.data?.content_json) {
+      return JSON.stringify(artifactDetail.data.content_json, null, 2);
+    }
+    return "";
+  }, [artifactDetail.data?.content_json, artifactDetail.data?.content_text, liveFiles, selectedLivePath]);
+
+  useEffect(() => {
+    if (!selectedText) return;
+    setInterpCode(selectedText);
+  }, [selectedText, selectedArtifactId, selectedLivePath]);
+
   const nodes = useMemo(() => {
     const order: string[] = [];
     const seen = new Set<string>();
@@ -372,10 +590,32 @@ export default function RunDetailPage() {
     return last?.node ?? "";
   }, [checkpointList]);
 
+  const planReviewPending = useMemo(() => {
+    if (run.data?.status !== "paused") return false;
+    let lastReq = -1;
+    let lastSub = -1;
+    for (const e of visibleEvents) {
+      if (e.type === "plan.review.required") lastReq = Math.max(lastReq, e.seq);
+      if (e.type === "plan.review.submitted") lastSub = Math.max(lastSub, e.seq);
+    }
+    return lastReq >= 0 && lastReq > lastSub;
+  }, [run.data?.status, visibleEvents]);
+
   useEffect(() => {
     if (!currentNode) return;
     setOpenNode((prev) => prev || currentNode);
   }, [currentNode]);
+
+  useEffect(() => {
+    if (nodes.length === 0) return;
+    if (openNode && nodes.includes(openNode)) return;
+    if (currentNode && nodes.includes(currentNode)) {
+      setOpenNode(currentNode);
+      return;
+    }
+    const fallback = nodes[nodes.length - 1] || nodes[0] || "";
+    if (fallback) setOpenNode(fallback);
+  }, [nodes, openNode, currentNode]);
 
   const completedNodes = useMemo(() => {
     const s = new Set<string>();
@@ -441,10 +681,108 @@ export default function RunDetailPage() {
   function latestCheckpointForNode(node: string) {
     for (let i = checkpointList.length - 1; i >= 0; i -= 1) {
       const cp = checkpointList[i];
-      if (cp.node === node) return cp;
+      if (cp.node === node) return cp as NodeCheckpoint;
     }
     return null;
   }
+
+  const sessionTimeline = useMemo<SessionNodeItem[]>(() => {
+    return nodes.map((node, index) => {
+      const completed = completedNodes.has(node);
+      const running = !completed && node === currentNode && run.data?.status === "running";
+      const outputs = outputsForNode(node);
+      const checkpoint = latestCheckpointForNode(node);
+      const latestOutput = outputs.length > 0 ? String(outputs[outputs.length - 1] || "").trim() : "";
+      const previewLine = latestOutput
+        ? latestOutput.split("\n")[0].slice(0, 180)
+        : checkpoint
+          ? `checkpoint #${checkpoint.seq} · ${fmtTime(checkpoint.created_at)}`
+          : "waiting…";
+      return {
+        node,
+        index,
+        status: running ? "running" : completed ? "done" : "pending",
+        outputs,
+        latestOutput,
+        previewLine,
+        checkpoint,
+      };
+    });
+  }, [nodes, completedNodes, currentNode, run.data?.status, outputsByRole, deltasByRole, checkpointList]);
+
+  const focusedSessionNode = useMemo<SessionNodeItem | null>(() => {
+    if (sessionTimeline.length === 0) return null;
+    if (openNode) {
+      const selected = sessionTimeline.find((item) => item.node === openNode);
+      if (selected) return selected;
+    }
+    const active = sessionTimeline.find((item) => item.node === currentNode);
+    return active ?? sessionTimeline[sessionTimeline.length - 1] ?? sessionTimeline[0];
+  }, [sessionTimeline, openNode, currentNode]);
+
+  const sessionRoleGroups = useMemo<SessionRoleGroup[]>(() => {
+    const byRole = new Map<SessionRoleKey, SessionNodeItem[]>();
+    for (const item of sessionTimeline) {
+      const key = sessionRoleKeyForNode(item.node);
+      const arr = byRole.get(key) ?? [];
+      arr.push(item);
+      byRole.set(key, arr);
+    }
+
+    const order: SessionRoleKey[] = ["planner", "engineer", "reviewer", "orchestration", "other"];
+    const groups: SessionRoleGroup[] = [];
+    for (const key of order) {
+      const items = byRole.get(key) ?? [];
+      if (items.length === 0) continue;
+      let done = 0;
+      let running = 0;
+      for (const it of items) {
+        if (it.status === "done") done += 1;
+        if (it.status === "running") running += 1;
+      }
+      groups.push({
+        key,
+        label: sessionRoleLabel(key),
+        items,
+        total: items.length,
+        done,
+        running,
+      });
+    }
+    return groups;
+  }, [sessionTimeline]);
+
+  useEffect(() => {
+    if (sessionRoleGroups.length === 0) return;
+    if (openRoleGroup && sessionRoleGroups.some((group) => group.key === openRoleGroup)) return;
+    const focusedKey = focusedSessionNode ? sessionRoleKeyForNode(focusedSessionNode.node) : null;
+    if (focusedKey && sessionRoleGroups.some((group) => group.key === focusedKey)) {
+      setOpenRoleGroup(focusedKey);
+      return;
+    }
+    const first = sessionRoleGroups[0];
+    if (first) setOpenRoleGroup(first.key);
+  }, [sessionRoleGroups, openRoleGroup, focusedSessionNode]);
+
+  const activeSessionRoleGroup = useMemo<SessionRoleGroup | null>(() => {
+    if (sessionRoleGroups.length === 0) return null;
+    if (openRoleGroup) {
+      const found = sessionRoleGroups.find((group) => group.key === openRoleGroup);
+      if (found) return found;
+    }
+    return sessionRoleGroups[0] ?? null;
+  }, [sessionRoleGroups, openRoleGroup]);
+
+  const assistantSessionDigest = useMemo(() => {
+    const lines: string[] = [];
+    for (const item of sessionTimeline) {
+      if (!item.latestOutput) continue;
+      lines.push(`【${titleForNode(item.node)}】`);
+      lines.push(item.latestOutput);
+      lines.push("");
+    }
+    return lines.join("\n").trim();
+  }, [sessionTimeline]);
 
   async function rerunFromNode(node: string) {
     setCtlPending(true);
@@ -586,7 +924,7 @@ export default function RunDetailPage() {
                 Pause
               </Button>
             ) : null}
-            {run.data?.status === "paused" ? (
+            {run.data?.status === "paused" && !planReviewPending ? (
               <Button
                 variant="secondary"
                 disabled={ctlPending}
@@ -620,6 +958,193 @@ export default function RunDetailPage() {
             ) : null}
           </div>
         </div>
+
+        {planReviewPending ? (
+          <div className="mt-4 rounded-2xl border border-indigo-200 bg-indigo-50 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-sm font-semibold">计划审核</div>
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="secondary"
+                  className="h-7 px-2 text-[11px]"
+                  disabled={!planReviewText}
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(planReviewText);
+                      setPlanReviewCopied(true);
+                      window.setTimeout(() => setPlanReviewCopied(false), 1000);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                >
+                  {planReviewCopied ? "Copied" : "Copy Plan"}
+                </Button>
+              </div>
+            </div>
+
+            <div className="mt-2 text-xs text-muted-foreground">
+              当前 Run 已暂停，等待你审核计划并提交修改意见（选择“需要修改”会先重新规划，再次暂停供你复审）。
+            </div>
+
+            <details className="mt-3 rounded-xl border bg-background p-3">
+              <summary className="cursor-pointer text-xs font-semibold text-muted-foreground">
+                查看计划（plan_review.json）
+              </summary>
+              <div className="mt-3 h-64">
+                <LineNumberedCode value={planReviewText || (planReviewDetail.isLoading ? "Loading…" : "No plan found.")} />
+              </div>
+            </details>
+
+            <div className="mt-3">
+              <div className="text-xs font-semibold text-muted-foreground">
+                你的修改意见（可选；选择“需要修改”时必填）
+              </div>
+              <textarea
+                className="mt-2 min-h-24 w-full resize-y rounded-xl border bg-background p-3 text-sm outline-none focus:ring-2 focus:ring-foreground/20"
+                placeholder="例如：补充验收标准、调整步骤优先级、限制依赖、明确输出文件结构、补充边界条件…"
+                value={planFeedback}
+                onChange={(e) => setPlanFeedback(e.target.value)}
+              />
+            </div>
+
+            {planReviewError ? (
+              <div className="mt-3 text-sm text-destructive">{planReviewError}</div>
+            ) : null}
+
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                disabled={submitPlanReview.isPending}
+                onClick={async () => {
+                  setPlanReviewError("");
+                  try {
+                    await submitPlanReview.mutateAsync({
+                      approved: true,
+                      feedback: planFeedback.trim() ? planFeedback : null,
+                    });
+                    setPlanFeedback("");
+                  } catch (err) {
+                    const e = err as { body?: { detail?: string } };
+                    setPlanReviewError(e?.body?.detail || "Submit plan review failed");
+                  }
+                }}
+              >
+                通过并继续
+              </Button>
+              <Button
+                variant="secondary"
+                disabled={submitPlanReview.isPending || planFeedback.trim().length === 0}
+                onClick={async () => {
+                  setPlanReviewError("");
+                  try {
+                    await submitPlanReview.mutateAsync({
+                      approved: false,
+                      feedback: planFeedback.trim() ? planFeedback : null,
+                    });
+                    setPlanFeedback("");
+                  } catch (err) {
+                    const e = err as { body?: { detail?: string } };
+                    setPlanReviewError(e?.body?.detail || "Submit plan review failed");
+                  }
+                }}
+              >
+                需要修改并重新规划
+              </Button>
+              <div className="text-xs text-muted-foreground">
+                {submitPlanReview.isPending ? "Submitting…" : ""}
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {reviewTodos.length > 0 ? (
+          <div className="mt-4 rounded-2xl border border-amber-300 bg-amber-50 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-sm font-semibold">Reviewer TODO</div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  className={
+                    todoFilter === "all"
+                      ? "rounded-full bg-foreground px-2 py-1 text-[11px] font-medium text-background"
+                      : "rounded-full border bg-background px-2 py-1 text-[11px] font-medium"
+                  }
+                  onClick={() => setTodoFilter("all")}
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  className={
+                    todoFilter === "blocker_major"
+                      ? "rounded-full bg-foreground px-2 py-1 text-[11px] font-medium text-background"
+                      : "rounded-full border bg-background px-2 py-1 text-[11px] font-medium"
+                  }
+                  onClick={() => setTodoFilter("blocker_major")}
+                >
+                  Blocker/Major
+                </button>
+                <button
+                  type="button"
+                  className={
+                    todoFilter === "plan"
+                      ? "rounded-full bg-foreground px-2 py-1 text-[11px] font-medium text-background"
+                      : "rounded-full border bg-background px-2 py-1 text-[11px] font-medium"
+                  }
+                  onClick={() => setTodoFilter("plan")}
+                >
+                  Plan
+                </button>
+                <button
+                  type="button"
+                  className={
+                    todoFilter === "minor"
+                      ? "rounded-full bg-foreground px-2 py-1 text-[11px] font-medium text-background"
+                      : "rounded-full border bg-background px-2 py-1 text-[11px] font-medium"
+                  }
+                  onClick={() => setTodoFilter("minor")}
+                >
+                  Minor
+                </button>
+                <Button
+                  variant="secondary"
+                  className="h-7 px-2 text-[11px]"
+                  disabled={filteredReviewTodos.length === 0}
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(todoFixPrompt);
+                      setTodoCopied(true);
+                      window.setTimeout(() => setTodoCopied(false), 1000);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                >
+                  {todoCopied ? "Copied" : "Copy Fix Prompt"}
+                </Button>
+              </div>
+            </div>
+            <div className="mt-2 space-y-2">
+              {filteredReviewTodos.slice(0, 12).map((it, idx) => (
+                <div key={`todo-${idx}`} className="rounded-lg border bg-background p-2 text-xs">
+                  <div className="text-muted-foreground">
+                    [{it.priority || "minor"}] {it.type === "plan" ? "plan" : "issue"}
+                    {it.type === "issue" && it.file ? ` · ${it.file}` : ""}
+                    {it.line_hint ? ` (${it.line_hint})` : ""}
+                    {it.type === "plan" && it.requirement ? ` · ${it.requirement}` : ""}
+                  </div>
+                  <div className="mt-1 whitespace-pre-wrap break-words text-sm">{it.task || "Pending action"}</div>
+                </div>
+              ))}
+              {filteredReviewTodos.length === 0 ? (
+                <div className="rounded-lg border bg-background p-2 text-xs text-muted-foreground">
+                  No TODO items for current filter.
+                </div>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
 
         <div className="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-[440px_1fr] lg:items-stretch">
           <section className="flex min-h-[640px] flex-col overflow-hidden rounded-2xl border bg-card">
@@ -681,147 +1206,176 @@ export default function RunDetailPage() {
                 </div>
               ) : null}
 
-              <Accordion type="single" collapsible value={openNode} onValueChange={(v) => setOpenNode(v)}>
-                {nodes.map((n, idx) => {
-                  const completed = completedNodes.has(n);
-                  const running = !completed && n === currentNode && run.data?.status === "running";
-                  const outputs = outputsForNode(n);
-                  const cp = latestCheckpointForNode(n);
-                  const preview = outputs.length > 0 ? (outputs[outputs.length - 1] || "").trim() : "";
-                  const previewLine = preview ? preview.split("\n")[0].slice(0, 140) : "";
-                  const isOpen = openNode === n;
-                  return (
-                    <AccordionItem
-                      key={n}
-                      value={n}
-                      className="mb-4 border-0 bg-transparent px-0"
-                    >
-                      <AccordionTrigger className="px-0 py-0 hover:no-underline">
-                        <div className="flex w-full items-start gap-3">
-                          <div className="mt-1 shrink-0">
-                            <span
+              <div className="rounded-2xl border bg-background p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-muted-foreground">助手会话（聚合视图）</div>
+                  <div className="text-[10px] text-muted-foreground">
+                    session {runId.slice(0, 8)} · {sessionTimeline.length} 节点
+                  </div>
+                </div>
+
+                {sessionTimeline.length > 0 ? (
+                  <>
+                    <div className="mt-3 rounded-2xl border bg-muted/10 p-3">
+                      <div className="text-[11px] font-semibold text-muted-foreground">会话角色分组</div>
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        {sessionRoleGroups.map((group) => {
+                          const active = activeSessionRoleGroup?.key === group.key;
+                          return (
+                            <button
+                              key={group.key}
+                              type="button"
+                              onClick={() => setOpenRoleGroup(group.key)}
                               className={
-                                running
-                                  ? "inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500"
-                                  : completed
-                                    ? "inline-flex h-2.5 w-2.5 rounded-full bg-foreground"
-                                    : "inline-flex h-2.5 w-2.5 rounded-full bg-muted-foreground/40"
-                              }
-                            />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <div
-                              className={
-                                isOpen
-                                  ? "rounded-2xl border bg-background px-4 py-3 shadow-sm"
-                                  : "rounded-2xl border bg-background/70 px-4 py-3"
+                                active
+                                  ? "flex items-center gap-2 rounded-full border bg-foreground px-3 py-1.5 text-xs text-background"
+                                  : "flex items-center gap-2 rounded-full border bg-background px-3 py-1.5 text-xs hover:bg-muted/30"
                               }
                             >
-                              <div className="flex items-center justify-between gap-3">
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-2">
-                                    <span className="rounded-full border bg-muted/10 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
-                                      第 {idx + 1} 步
-                                    </span>
-                                    <span className="truncate text-sm font-semibold">{titleForNode(n)}</span>
-                                    {running ? (
-                                      <span className="rounded-full bg-foreground px-2 py-0.5 text-[10px] font-medium text-background">
-                                        running
-                                      </span>
-                                    ) : completed ? (
-                                      <span className="rounded-full border bg-background px-2 py-0.5 text-[10px] font-medium">
-                                        done
-                                      </span>
-                                    ) : (
-                                      <span className="rounded-full border bg-muted/30 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
-                                        pending
-                                      </span>
-                                    )}
-                                  </div>
-                                  {!isOpen ? (
-                                    <div className="mt-1 whitespace-normal break-words text-xs text-muted-foreground">
-                                      {previewLine
-                                        ? previewLine
-                                        : cp
-                                          ? `checkpoint #${cp.seq} · ${fmtTime(cp.created_at)}`
-                                          : "waiting…"}
-                                    </div>
-                                  ) : null}
-                                </div>
-                                <div className="shrink-0 text-xs text-muted-foreground">
-                                  {cp ? fmtTime(cp.created_at) : ""}
-                                </div>
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-                      </AccordionTrigger>
-
-                      <AccordionContent className="px-0 pb-0">
-                        <div className="ml-[22px] mt-3 space-y-3">
-                          <div className="flex items-center justify-end gap-2">
-                            <Button
-                              variant="secondary"
-                              className="h-8 px-3 text-xs"
-                              disabled={ctlPending}
-                              onClick={() => rerunFromNode(n)}
-                            >
-                              Re-run from this node
-                            </Button>
-                          </div>
-
-                          <div className="rounded-2xl border bg-muted/10 p-4">
-                            <div className="flex items-center justify-between gap-3">
-                              <div className="text-xs font-semibold text-muted-foreground">
-                                {titleForNode(n)} 输出
-                              </div>
-                              {cp ? (
-                                <div className="text-[10px] text-muted-foreground">
-                                  checkpoint #{cp.seq}
-                                </div>
+                              <span>{group.label}</span>
+                              <span
+                                className={
+                                  active
+                                    ? "rounded-full border border-background/40 bg-background/20 px-1.5 py-0.5 text-[10px]"
+                                    : "rounded-full border bg-muted/10 px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                                }
+                              >
+                                {group.done}/{group.total}
+                              </span>
+                              {group.running > 0 ? (
+                                <span
+                                  className={
+                                    active
+                                      ? "rounded-full border border-background/40 bg-background/20 px-1.5 py-0.5 text-[10px]"
+                                      : "rounded-full border bg-muted/10 px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                                  }
+                                >
+                                  running:{group.running}
+                                </span>
                               ) : null}
-                            </div>
-                            <div className="mt-3 whitespace-pre-wrap break-words text-sm leading-6">
-                              {outputs.length > 0 ? outputs[outputs.length - 1] : "暂无输出。"}
-                            </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {(activeSessionRoleGroup?.items ?? []).map((item) => {
+                          const active = focusedSessionNode?.node === item.node;
+                          return (
+                            <button
+                              key={item.node}
+                              type="button"
+                              onClick={() => setOpenNode(item.node)}
+                              className={
+                                active
+                                  ? "flex items-center gap-2 rounded-full border bg-foreground px-3 py-1.5 text-xs text-background"
+                                  : "flex items-center gap-2 rounded-full border bg-background px-3 py-1.5 text-xs hover:bg-muted/30"
+                              }
+                              title={item.previewLine}
+                            >
+                              <span className={active ? "inline-flex h-2 w-2 rounded-full bg-background/90" : nodeStatusDotClass(item.status)} />
+                              <span className="max-w-[180px] truncate">#{item.index + 1} {titleForNode(item.node)}</span>
+                              <span
+                                className={
+                                  active
+                                    ? "rounded-full border border-background/40 bg-background/20 px-1.5 py-0.5 text-[10px] uppercase"
+                                    : "rounded-full border bg-muted/10 px-1.5 py-0.5 text-[10px] uppercase text-muted-foreground"
+                                }
+                              >
+                                {nodeStatusText(item.status)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="mt-4 rounded-2xl border bg-muted/10 p-4">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded-full border bg-muted/10 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                              聚焦节点
+                            </span>
+                            <span className="truncate text-sm font-semibold">
+                              {focusedSessionNode ? titleForNode(focusedSessionNode.node) : "—"}
+                            </span>
+                            {focusedSessionNode ? (
+                              <span className={nodeStatusBadgeClass(focusedSessionNode.status)}>
+                                {nodeStatusText(focusedSessionNode.status)}
+                              </span>
+                            ) : null}
                           </div>
-
-                          {outputs.length > 1 ? (
-                            <details className="rounded-2xl border bg-background p-4">
-                              <summary className="cursor-pointer text-xs font-semibold text-muted-foreground">
-                                查看历史输出（{outputs.length - 1} 条）
-                              </summary>
-                              <div className="mt-3 space-y-3">
-                                {outputs.slice(0, -1).map((t, outIdx) => (
-                                  <div key={`${n}-out-${outIdx}`} className="rounded-2xl border bg-muted/10 p-4">
-                                    <div className="text-[10px] text-muted-foreground">output {outIdx + 1}</div>
-                                    <div className="mt-2 whitespace-pre-wrap break-words text-sm leading-6">{t}</div>
-                                  </div>
-                                ))}
-                              </div>
-                            </details>
-                          ) : null}
-
-                          {cp ? (
-                            <details className="rounded-2xl border bg-background p-4">
-                              <summary className="cursor-pointer text-xs font-semibold text-muted-foreground">
-                                查看节点详情（state JSON）
-                              </summary>
-                              <div className="mt-3 h-56">
-                                <LineNumberedCode value={JSON.stringify(cp.state, null, 2)} />
-                              </div>
-                            </details>
-                          ) : null}
+                          <div className="mt-1 whitespace-normal break-words text-xs text-muted-foreground">
+                            {focusedSessionNode?.previewLine || "waiting…"}
+                          </div>
                         </div>
-                      </AccordionContent>
-                    </AccordionItem>
-                  );
-                })}
-              </Accordion>
+                        <div className="shrink-0 text-xs text-muted-foreground">
+                          {focusedSessionNode?.checkpoint ? fmtTime(focusedSessionNode.checkpoint.created_at) : ""}
+                        </div>
+                      </div>
+                      <div className="mt-3 whitespace-pre-wrap break-words text-sm leading-6">
+                        {focusedSessionNode?.latestOutput || "暂无输出。"}
+                      </div>
+                      <div className="mt-3 flex items-center justify-end gap-2">
+                        <Button
+                          variant="secondary"
+                          className="h-8 px-3 text-xs"
+                          disabled={ctlPending || !focusedSessionNode}
+                          onClick={() => {
+                            if (!focusedSessionNode) return;
+                            rerunFromNode(focusedSessionNode.node);
+                          }}
+                        >
+                          Re-run from focused node
+                        </Button>
+                      </div>
+                    </div>
 
-              {nodes.length === 0 ? (
-                <div className="rounded-2xl border bg-background p-4 text-sm text-muted-foreground">等待节点开始…</div>
-              ) : null}
+                    {focusedSessionNode && focusedSessionNode.outputs.length > 1 ? (
+                      <details className="mt-3 rounded-2xl border bg-background p-4">
+                        <summary className="cursor-pointer text-xs font-semibold text-muted-foreground">
+                          查看聚焦节点历史输出（{focusedSessionNode.outputs.length - 1} 条）
+                        </summary>
+                        <div className="mt-3 space-y-3">
+                          {focusedSessionNode.outputs.slice(0, -1).map((text, outIdx) => (
+                            <div key={`${focusedSessionNode.node}-out-${outIdx}`} className="rounded-2xl border bg-muted/10 p-4">
+                              <div className="text-[10px] text-muted-foreground">output {outIdx + 1}</div>
+                              <div className="mt-2 whitespace-pre-wrap break-words text-sm leading-6">{text}</div>
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    ) : null}
+
+                    {focusedSessionNode?.checkpoint ? (
+                      <details className="mt-3 rounded-2xl border bg-background p-4">
+                        <summary className="cursor-pointer text-xs font-semibold text-muted-foreground">
+                          查看聚焦节点详情（state JSON）
+                        </summary>
+                        <div className="mt-3 h-56">
+                          <LineNumberedCode value={JSON.stringify(focusedSessionNode.checkpoint.state, null, 2)} />
+                        </div>
+                      </details>
+                    ) : null}
+
+                    {assistantSessionDigest ? (
+                      <details className="mt-3 rounded-2xl border bg-background p-4">
+                        <summary className="cursor-pointer text-xs font-semibold text-muted-foreground">
+                          查看助手会话聚合输出
+                        </summary>
+                        <div className="mt-3 max-h-72 overflow-auto whitespace-pre-wrap break-words text-sm leading-6">
+                          {assistantSessionDigest}
+                        </div>
+                      </details>
+                    ) : null}
+                  </>
+                ) : (
+                  <div className="mt-3 rounded-2xl border bg-background p-4 text-sm text-muted-foreground">
+                    等待节点开始…
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="border-t bg-background p-4">
@@ -854,16 +1408,8 @@ export default function RunDetailPage() {
                     className="h-8 px-3 text-xs"
                     disabled={!artifactDetail.data && !selectedLivePath}
                     onClick={async () => {
-                      const live = liveFiles.find((f) => f.path === selectedLivePath) ?? null;
-                      const txt = live
-                        ? live.content
-                        : artifactDetail.data?.content_text
-                          ? artifactDetail.data.content_text
-                          : artifactDetail.data?.content_json
-                            ? JSON.stringify(artifactDetail.data.content_json, null, 2)
-                            : "";
                       try {
-                        await navigator.clipboard.writeText(txt);
+                        await navigator.clipboard.writeText(selectedText);
                         setCopied(true);
                         window.setTimeout(() => setCopied(false), 900);
                       } catch {
@@ -901,6 +1447,31 @@ export default function RunDetailPage() {
                   <Button
                     variant="secondary"
                     className="h-8 px-3 text-xs"
+                    disabled={sandboxExec.isPending || (!interpCode.trim() && !selectedArtifactId)}
+                    onClick={async () => {
+                      setInterpError("");
+                      setInterpResult(null);
+                      try {
+                        const data = await sandboxExec.mutateAsync({
+                          artifact_id: selectedArtifactId || null,
+                          code: interpCode || null,
+                          language: interpLang,
+                          entry_filename: selected?.name || null,
+                          stdin: interpStdin || null,
+                          timeout_sec: interpTimeout,
+                        });
+                        setInterpResult(data);
+                      } catch (err) {
+                        const e = err as { body?: { detail?: string } };
+                        setInterpError(e?.body?.detail || "Sandbox execution failed");
+                      }
+                    }}
+                  >
+                    {sandboxExec.isPending ? "Running…" : "Run in Sandbox"}
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    className="h-8 px-3 text-xs"
                     onClick={() => {
                       window.location.href = `/api/runs/${runId}/workspace.zip`;
                     }}
@@ -934,7 +1505,7 @@ export default function RunDetailPage() {
               </div>
             </div>
 
-            <div className="grid flex-1 grid-cols-1 overflow-hidden md:grid-cols-[280px_1fr]">
+              <div className="grid flex-1 grid-cols-1 overflow-hidden md:grid-cols-[280px_1fr]">
               <aside className="overflow-auto border-r bg-background p-3">
                 {arts.isLoading ? <Skeleton className="h-6 w-full" /> : null}
 
@@ -1050,6 +1621,70 @@ export default function RunDetailPage() {
                     Waiting for artifacts…
                   </div>
                 )}
+
+                <div className="mt-3 rounded-xl border bg-muted/10 p-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="text-xs font-semibold text-muted-foreground">代码解释器</div>
+                    <select
+                      value={interpLang}
+                      onChange={(e) => setInterpLang(e.target.value)}
+                      className="h-8 rounded-lg border bg-background px-2 text-xs"
+                    >
+                      <option value="python">python</option>
+                      <option value="javascript">javascript</option>
+                      <option value="bash">bash</option>
+                    </select>
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={interpTimeout}
+                      onChange={(e) => setInterpTimeout(Number(e.target.value || "8"))}
+                      className="h-8 w-24 rounded-lg border bg-background px-2 text-xs"
+                    />
+                    <span className="text-xs text-muted-foreground">timeout(s)</span>
+                  </div>
+
+                  <div className="mt-2">
+                    <CodeEditor
+                      path={selected?.name || "sandbox.py"}
+                      value={interpCode}
+                      onChange={setInterpCode}
+                      height={220}
+                    />
+                  </div>
+
+                  <div className="mt-2">
+                    <div className="text-xs text-muted-foreground">stdin</div>
+                    <CodeEditor path="stdin.txt" value={interpStdin} onChange={setInterpStdin} height={100} />
+                  </div>
+
+                  <div className="mt-2 rounded-lg border bg-background p-2 text-xs">
+                    {interpError ? <div className="whitespace-pre-wrap text-destructive">{interpError}</div> : null}
+                    {interpResult ? (
+                      <div className="space-y-2">
+                        <div className="text-muted-foreground">
+                          status: {interpResult.ok ? "ok" : "failed"} | code: {interpResult.exit_code} | time:{" "}
+                          {interpResult.duration_ms}ms
+                        </div>
+                        <div>
+                          <div className="text-muted-foreground">stdout</div>
+                          <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded bg-muted/20 p-2">
+                            {interpResult.stdout || "(empty)"}
+                          </pre>
+                        </div>
+                        <div>
+                          <div className="text-muted-foreground">stderr</div>
+                          <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded bg-muted/20 p-2">
+                            {interpResult.stderr || "(empty)"}
+                          </pre>
+                        </div>
+                      </div>
+                    ) : !interpError ? (
+                      <div className="text-muted-foreground">Run selected code in isolated sandbox.</div>
+                    ) : null}
+                  </div>
+                </div>
               </div>
             </div>
           </section>

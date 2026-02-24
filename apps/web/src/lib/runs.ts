@@ -7,12 +7,16 @@ import {
   RunDetailSchema,
   RunEventsSchema,
   RunListSchema,
+  SandboxExecuteResponseSchema,
+  PlanReviewResponseSchema,
   type RunArtifacts,
   type ArtifactDetail,
   type RunDetail,
   type RunCheckpoints,
   type RunEvents,
   type RunList,
+  type SandboxExecuteResponse,
+  type PlanReviewResponse,
 } from "@atoms/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch, apiJson } from "@/lib/api";
@@ -119,6 +123,40 @@ export function useCreateRun() {
     },
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: ["runs"] });
+    },
+  });
+}
+
+export function useSandboxExecute(runId: string) {
+  return useMutation({
+    mutationFn: async (payload: {
+      artifact_id?: string | null;
+      code?: string | null;
+      language: string;
+      entry_filename?: string | null;
+      stdin?: string | null;
+      timeout_sec?: number | null;
+    }): Promise<SandboxExecuteResponse> => {
+      const res = await apiFetch(`/api/runs/${runId}/sandbox/execute`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      return apiJson(res, SandboxExecuteResponseSchema);
+    },
+  });
+}
+
+export function useSubmitPlanReview(runId: string) {
+  return useMutation({
+    mutationFn: async (payload: {
+      approved: boolean;
+      feedback?: string | null;
+    }): Promise<PlanReviewResponse> => {
+      const res = await apiFetch(`/api/runs/${runId}/plan/review`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      return apiJson(res, PlanReviewResponseSchema);
     },
   });
 }

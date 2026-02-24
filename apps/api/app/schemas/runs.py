@@ -71,3 +71,32 @@ class RunCheckpointPublic(BaseModel):
 
 class RunCheckpoints(BaseModel):
     checkpoints: list[RunCheckpointPublic]
+
+
+class SandboxExecuteRequest(BaseModel):
+    artifact_id: str | None = None
+    code: str | None = Field(default=None, max_length=200_000)
+    language: str = Field(default="python", min_length=2, max_length=32)
+    entry_filename: str | None = Field(default=None, max_length=240)
+    stdin: str | None = Field(default=None, max_length=50_000)
+    timeout_sec: int | None = Field(default=8, ge=1, le=20)
+
+
+class SandboxExecuteResponse(BaseModel):
+    ok: bool
+    language: str
+    command: str
+    exit_code: int
+    timed_out: bool
+    stdout: str
+    stderr: str
+    duration_ms: int
+
+
+class PlanReviewRequest(BaseModel):
+    approved: bool = True
+    feedback: str | None = Field(default=None, max_length=50_000)
+
+
+class PlanReviewResponse(BaseModel):
+    ok: bool

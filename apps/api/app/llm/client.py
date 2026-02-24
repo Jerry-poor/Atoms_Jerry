@@ -88,7 +88,11 @@ def chat(
                     for line in resp.iter_lines():
                         if not line:
                             continue
-                        s = line.decode("utf-8", errors="ignore").strip()
+                        # httpx iter_lines() may yield `str` (decoded) or `bytes` depending on version/config.
+                        if isinstance(line, (bytes, bytearray, memoryview)):
+                            s = bytes(line).decode("utf-8", errors="ignore").strip()
+                        else:
+                            s = str(line).strip()
                         if not s.startswith("data:"):
                             continue
                         data_s = s[len("data:") :].strip()

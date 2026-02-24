@@ -7,6 +7,7 @@ import { AppTopNav } from "@/components/top-nav";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Switch } from "@/components/ui/switch";
 import { useProjects } from "@/lib/projects";
 import { useCreateRun, useRunsFiltered } from "@/lib/runs";
 
@@ -34,6 +35,7 @@ export default function RunsPage() {
   const [input, setInput] = useState("");
   const [mode, setMode] = useState<"engineer" | "team">("team");
   const [userRulesText, setUserRulesText] = useState("");
+  const [planReview, setPlanReview] = useState(false);
 
   useEffect(() => {
     const value = new URLSearchParams(window.location.search).get("prompt");
@@ -114,6 +116,12 @@ export default function RunsPage() {
             </button>
           </div>
 
+          <div className="mt-3 flex items-center gap-2">
+            <span className="text-xs text-muted-foreground">计划审核：</span>
+            <Switch checked={planReview} onCheckedChange={setPlanReview} />
+            <span className="text-xs text-muted-foreground">在写代码前暂停，允许人工审核计划并提出修改意见</span>
+          </div>
+
           <div className="mt-3 flex flex-col gap-3 md:flex-row">
             <Input
               value={input}
@@ -126,12 +134,16 @@ export default function RunsPage() {
                   .split("\n")
                   .map((x) => x.trim())
                   .filter(Boolean);
+                const final_rules = [
+                  ...(planReview ? ["option:plan_review"] : []),
+                  ...user_rules,
+                ];
                 const r = await create.mutateAsync({
                   input,
                   mode,
                   roles: mode === "team" ? [...TEAM_ROLES] : null,
                   project_id: activeProjectId,
-                  user_rules: user_rules.length ? user_rules : null,
+                  user_rules: final_rules.length ? [...new Set(final_rules)] : null,
                 });
                 setInput("");
                 window.location.href = `/app/runs/${r.id}`;

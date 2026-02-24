@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import mimetypes
 import re
+import shutil
 import time
+from pathlib import Path
 from uuid import UUID
 
+from app.core.config import get_settings
 from app.db.models.run import Run
 from app.db.session import SessionLocal
 from langgraph.types import Command
@@ -54,6 +57,38 @@ _RE_IMPORT_OS = re.compile(r"(?m)^\s*import\s+os\b|^\s*from\s+os\s+import\b")
 _RE_FS_WRITE = re.compile(
     r"(?i)\b(open|write_text|write_bytes|mkdir|rmdir|remove|unlink|rename|replace)\b"
 )
+
+
+def _resolve_run_output_root() -> Path:
+    raw = (get_settings().run_output_dir or "").strip() or ".runs_output"
+    p = Path(raw)
+    if not p.is_absolute():
+        p = (Path.cwd() / p).resolve()
+    return p
+
+
+def _materialize_run_workspace(run_id: UUID, files: list[dict]) -> tuple[str, int]:
+    root = _resolve_run_output_root()
+    root.mkdir(parents=True, exist_ok=True)
+    run_dir = root / str(run_id)
+    if run_dir.exists():
+        shutil.rmtree(run_dir, ignore_errors=True)
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    written = 0
+    for f in files or []:
+        if not isinstance(f, dict):
+            continue
+        rel = _sanitize_name(str(f.get("path") or ""))
+        if not rel:
+            continue
+        content = str(f.get("content") or "")
+        dst = run_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(content, encoding="utf-8")
+        written += 1
+
+    return str(run_dir), written
 
 
 def _scan_rule_violations(files: list[dict]) -> list[str]:
@@ -153,6 +188,44 @@ def execute_run(run_id: UUID) -> None:
         token = LLM_STREAM_EMITTER.set(emit_delta)
         # Stream node updates so we can checkpoint at each node boundary.
         for update in WORKFLOW.stream(initial_input, stream_mode="updates"):
+            if isinstance(update, dict):
+                for node, node_state in update.items():
+                    if not isinstance(node_state, dict):
+                        continue
+                    state = node_state  # latest state at this node
+                    outputs = state.get("outputs")
+                    if isinstance(outputs, dict):
+                        for role, text in outputs.items():
+                            if not isinstance(role, str) or not isinstance(text, str):
+                                continue
+                            prev = seen_outputs.get(role)
+                            if prev == text:
+                                continue
+                            seen_outputs[role] = text
+                            with SessionLocal() as db:
+                                svc.add_event(
+                                    db,
+                                    run_id,
+                                    type="agent.output",
+                                    message=role,
+                                    data={"role": role, "text": text},
+                                )
+                                db.commit()
+
+                    with SessionLocal() as db:
+                        svc.add_checkpoint(db, run_id, node=str(node), state=dict(state))
+                        svc.add_event(
+                            db, run_id, type="checkpoint.saved", message="Checkpoint saved", data={"node": node}
+                        )
+                        svc.add_event(
+                            db,
+                            run_id,
+                            type="node.completed",
+                            message=f"{node} completed",
+                            data={"node": node},
+                        )
+                        db.commit()
+
             # Handle pause/cancel controls between LangGraph node updates.
             while True:
                 with SessionLocal() as db:
@@ -172,36 +245,6 @@ def execute_run(run_id: UUID) -> None:
                         db.commit()
                         paused_emitted = True
                 time.sleep(0.4)
-            if not isinstance(update, dict):
-                continue
-            for node, node_state in update.items():
-                if not isinstance(node_state, dict):
-                    continue
-                state = node_state  # latest state at this node
-                outputs = state.get("outputs")
-                if isinstance(outputs, dict):
-                    for role, text in outputs.items():
-                        if not isinstance(role, str) or not isinstance(text, str):
-                            continue
-                        prev = seen_outputs.get(role)
-                        if prev == text:
-                            continue
-                        seen_outputs[role] = text
-                        with SessionLocal() as db:
-                            svc.add_event(
-                                db,
-                                run_id,
-                                type="agent.output",
-                                message=role,
-                                data={"role": role, "text": text},
-                            )
-                            db.commit()
-
-                with SessionLocal() as db:
-                    svc.add_checkpoint(db, run_id, node=str(node), state=dict(state))
-                    svc.add_event(db, run_id, type="checkpoint.saved", message="Checkpoint saved", data={"node": node})
-                    svc.add_event(db, run_id, type="node.completed", message=f"{node} completed", data={"node": node})
-                    db.commit()
 
         # Flush remaining deltas, if any.
         for r, chunk in list(delta_buf.items()):
@@ -241,6 +284,19 @@ def execute_run(run_id: UUID) -> None:
                 if violations:
                     summary = summary + "\n\n[Global rule violations]\n- " + "\n- ".join(violations)
                 run.output_text = summary
+                workspace_path = ""
+                workspace_count = 0
+                if files:
+                    try:
+                        workspace_path, workspace_count = _materialize_run_workspace(run_id, files)
+                    except Exception as ex:
+                        svc.add_event(
+                            db,
+                            run_id,
+                            type="workspace.materialize_failed",
+                            message="Workspace materialize failed",
+                            data={"error": str(ex)},
+                        )
                 # Persist generated files as individual artifacts so the UI can show them as code tabs.
                 if files:
                     manifest = []
@@ -275,6 +331,14 @@ def execute_run(run_id: UUID) -> None:
                     mime_type="application/json",
                     content_json=final if isinstance(final, dict) else {"final": final},
                 )
+                if workspace_path:
+                    svc.add_event(
+                        db,
+                        run_id,
+                        type="workspace.materialized",
+                        message="Workspace materialized",
+                        data={"path": workspace_path, "files": workspace_count},
+                    )
                 svc.set_status(db, run, "succeeded")
                 svc.add_event(db, run_id, type="run.succeeded", message="Run succeeded", data={})
                 db.commit()

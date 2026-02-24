@@ -30,14 +30,31 @@ from app.schemas.runs import (
     RunEvents,
     RunList,
     RunPublic,
+    SandboxExecuteRequest,
+    SandboxExecuteResponse,
+    PlanReviewRequest,
+    PlanReviewResponse,
 )
 from app.services.run_service import RunService
+from app.services.sandbox import run_code_sandboxed
 
 router = APIRouter()
 
 ALLOWED_RUN_MODES = {"engineer", "team"}
 _FILENAME_SAFE = re.compile(r"[^a-zA-Z0-9._-]+")
 _TERMINAL_STATUSES = {"succeeded", "failed", "canceled"}
+_SANDBOX_LANGS = {"python", "javascript", "js", "bash", "sh"}
+
+
+def _default_entry_name(lang: str) -> str:
+    ll = (lang or "").strip().lower()
+    if ll == "python":
+        return "main.py"
+    if ll in {"javascript", "js"}:
+        return "main.js"
+    if ll in {"bash", "sh"}:
+        return "main.sh"
+    return "main.txt"
 
 
 def _run_public(r: Run) -> RunPublic:
@@ -57,6 +74,29 @@ def _run_public(r: Run) -> RunPublic:
 def _assert_owner(run: Run, user: User) -> None:
     if run.user_id != user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
+
+
+def _plan_review_pending(db: Session, run_id: UUID) -> bool:
+    """Return True if a plan review has been required but not yet submitted."""
+    req_stmt = (
+        select(RunEvent.seq)
+        .where(RunEvent.run_id == run_id, RunEvent.type == "plan.review.required")
+        .order_by(RunEvent.seq.desc())
+        .limit(1)
+    )
+    sub_stmt = (
+        select(RunEvent.seq)
+        .where(RunEvent.run_id == run_id, RunEvent.type == "plan.review.submitted")
+        .order_by(RunEvent.seq.desc())
+        .limit(1)
+    )
+    last_req = db.execute(req_stmt).scalars().first()
+    last_sub = db.execute(sub_stmt).scalars().first()
+    if last_req is None:
+        return False
+    if last_sub is None:
+        return True
+    return int(last_req) > int(last_sub)
 
 
 @router.post("", response_model=RunDetail, status_code=201)
@@ -294,6 +334,94 @@ def get_artifact(
     )
 
 
+@router.post("/{run_id}/sandbox/execute", response_model=SandboxExecuteResponse)
+def execute_in_sandbox(
+    run_id: UUID,
+    payload: SandboxExecuteRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> SandboxExecuteResponse:
+    run = db.get(Run, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Not found")
+    _assert_owner(run, user)
+
+    language = (payload.language or "python").strip().lower()
+    if language not in _SANDBOX_LANGS:
+        raise HTTPException(status_code=400, detail=f"Unsupported language '{language}'")
+
+    selected_art: RunArtifact | None = None
+    if payload.artifact_id:
+        try:
+            aid = UUID(payload.artifact_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid artifact_id") from None
+        selected_art = db.get(RunArtifact, aid)
+        if not selected_art or selected_art.run_id != run_id:
+            raise HTTPException(status_code=404, detail="Artifact not found")
+
+    code = payload.code or ""
+    if not code.strip() and selected_art and selected_art.content_text is not None:
+        code = selected_art.content_text
+    elif not code.strip() and selected_art and selected_art.content_json is not None:
+        code = json.dumps(selected_art.content_json, ensure_ascii=False, indent=2)
+    if not (code or "").strip():
+        raise HTTPException(status_code=400, detail="No executable code provided")
+
+    entry_name = (
+        (selected_art.name if selected_art else None)
+        or (payload.entry_filename or "").strip()
+        or _default_entry_name(language)
+    )
+
+    workspace_stmt = (
+        select(RunArtifact)
+        .where(RunArtifact.run_id == run_id)
+        .order_by(RunArtifact.created_at.asc())
+    )
+    workspace_arts = db.execute(workspace_stmt).scalars().all()
+
+    try:
+        res = run_code_sandboxed(
+            language=language,
+            entry_filename=entry_name,
+            entry_content=code or "",
+            workspace_artifacts=workspace_arts,
+            stdin_text=payload.stdin or "",
+            timeout_sec=payload.timeout_sec or 8,
+        )
+    except RuntimeError as ex:
+        raise HTTPException(status_code=400, detail=str(ex)) from ex
+
+    svc = RunService()
+    svc.add_event(
+        db,
+        run_id,
+        type="sandbox.executed",
+        message="Sandbox executed",
+        data={
+            "ok": res.ok,
+            "language": res.language,
+            "exit_code": res.exit_code,
+            "timed_out": res.timed_out,
+            "duration_ms": res.duration_ms,
+            "entry": entry_name,
+            "artifact_id": payload.artifact_id,
+        },
+    )
+    db.commit()
+    return SandboxExecuteResponse(
+        ok=res.ok,
+        language=res.language,
+        command=res.command,
+        exit_code=res.exit_code,
+        timed_out=res.timed_out,
+        stdout=res.stdout,
+        stderr=res.stderr,
+        duration_ms=res.duration_ms,
+    )
+
+
 @router.get("/{run_id}/artifacts/{artifact_id}/download")
 def download_artifact(
     run_id: UUID,
@@ -508,9 +636,57 @@ def resume_run(
         return RunDetail(**_run_public(run).model_dump(), output_text=run.output_text, error=run.error)
     if run.status != "paused":
         raise HTTPException(status_code=400, detail="Run is not paused")
+    if _plan_review_pending(db, run_id):
+        raise HTTPException(status_code=400, detail="Plan review is pending; submit plan review to continue")
     svc = RunService()
     run.status = "running"
     svc.add_event(db, run_id, type="run.resume.requested", message="Resume requested", data={})
     db.add(run)
     db.commit()
     return RunDetail(**_run_public(run).model_dump(), output_text=run.output_text, error=run.error)
+
+
+@router.post("/{run_id}/plan/review", response_model=PlanReviewResponse)
+def submit_plan_review(
+    run_id: UUID,
+    payload: PlanReviewRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> PlanReviewResponse:
+    run = db.get(Run, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Not found")
+    _assert_owner(run, user)
+    if run.status != "paused":
+        raise HTTPException(status_code=400, detail="Run is not paused")
+    if not _plan_review_pending(db, run_id):
+        raise HTTPException(status_code=400, detail="Plan review is not pending")
+
+    feedback = (payload.feedback or "").strip()
+    if not bool(payload.approved) and not feedback:
+        raise HTTPException(status_code=400, detail="Feedback is required when plan is not approved")
+
+    svc = RunService()
+    svc.add_artifact(
+        db,
+        run_id,
+        name="plan_review_action.json",
+        mime_type="application/json",
+        content_json={
+            "approved": bool(payload.approved),
+            "feedback": feedback,
+        },
+    )
+    svc.add_event(
+        db,
+        run_id,
+        type="plan.review.submitted",
+        message="Plan review submitted",
+        data={"approved": bool(payload.approved), "has_feedback": bool(feedback)},
+    )
+
+    run.status = "running"
+    db.add(run)
+
+    db.commit()
+    return PlanReviewResponse(ok=True)

@@ -126,3 +126,8 @@ docker compose logs -f api
 docker compose logs -f web
 ```
 
+## 9. 生成代码落盘目录
+
+- Run 成功后，API 会把代码文件自动写入本地目录：`run_outputs/<run_id>/`
+- Docker 默认映射：`./run_outputs` -> 容器内 `/workspace_outputs`
+- 可通过环境变量 `RUN_OUTPUT_DIR` 自定义输出路径

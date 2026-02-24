@@ -105,6 +105,7 @@ export default function WorkspacePage() {
   const [teamRoles, setTeamRoles] = useState<TeamRoleId[]>(() =>
     defaultTeamSelection(),
   );
+  const [planReview, setPlanReview] = useState(false);
 
   useEffect(() => {
     // When landing from marketing `/app?prompt=...`, keep URL clean after we hydrate the input.
@@ -540,12 +541,16 @@ export default function WorkspacePage() {
                       .split("\n")
                       .map((x) => x.trim())
                       .filter(Boolean);
+                    const final_rules = [
+                      ...(planReview ? ["option:plan_review"] : []),
+                      ...user_rules,
+                    ];
                     const r = await createRun.mutateAsync({
                       input,
                       mode,
                       roles: mode === "team" ? [...teamRoles] : null,
                       project_id: activeProjectId,
-                      user_rules: user_rules.length ? user_rules : null,
+                      user_rules: final_rules.length ? [...new Set(final_rules)] : null,
                     });
                     setPrompt("");
                     router.push(`/app/runs/${r.id}`);
@@ -559,6 +564,14 @@ export default function WorkspacePage() {
                 >
                   Run
                 </Button>
+              </div>
+
+              <div className="mt-3 flex items-center gap-2">
+                <span className="text-xs text-muted-foreground">计划审核：</span>
+                <Switch checked={planReview} onCheckedChange={setPlanReview} />
+                <span className="text-xs text-muted-foreground">
+                  在写代码前暂停，允许人工审核计划并提出修改意见
+                </span>
               </div>
 
               <details className="mt-3 rounded-xl border bg-muted/10 p-3">

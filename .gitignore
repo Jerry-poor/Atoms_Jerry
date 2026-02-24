@@ -19,6 +19,9 @@ Thumbs.db
 *.log
 *.db
 
+# Generated run workspaces (materialized code output)
+run_outputs/
+
 # Local docs/reports (requirements, UI docs, audit reports)
 代码检查报告.md
 *检查报告*.md

@@ -82,6 +82,39 @@ export const RunArtifactsSchema = z.object({
 });
 export type RunArtifacts = z.infer<typeof RunArtifactsSchema>;
 
+export const SandboxExecuteRequestSchema = z.object({
+  artifact_id: z.string().nullable().optional(),
+  code: z.string().nullable().optional(),
+  language: z.string(),
+  entry_filename: z.string().nullable().optional(),
+  stdin: z.string().nullable().optional(),
+  timeout_sec: z.number().int().min(1).max(20).nullable().optional(),
+});
+export type SandboxExecuteRequest = z.infer<typeof SandboxExecuteRequestSchema>;
+
+export const SandboxExecuteResponseSchema = z.object({
+  ok: z.boolean(),
+  language: z.string(),
+  command: z.string(),
+  exit_code: z.number().int(),
+  timed_out: z.boolean(),
+  stdout: z.string(),
+  stderr: z.string(),
+  duration_ms: z.number().int(),
+});
+export type SandboxExecuteResponse = z.infer<typeof SandboxExecuteResponseSchema>;
+
+export const PlanReviewRequestSchema = z.object({
+  approved: z.boolean(),
+  feedback: z.string().nullable().optional(),
+});
+export type PlanReviewRequest = z.infer<typeof PlanReviewRequestSchema>;
+
+export const PlanReviewResponseSchema = z.object({
+  ok: z.boolean(),
+});
+export type PlanReviewResponse = z.infer<typeof PlanReviewResponseSchema>;
+
 export const ProjectPublicSchema = z.object({
   id: z.string(),
   name: z.string(),

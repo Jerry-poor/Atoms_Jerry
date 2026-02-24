@@ -32,6 +32,9 @@ class Settings(BaseModel):
     deepseek_api_base: str | None = None
     deepseek_model: str | None = None
 
+    # Optional local materialization dir for generated run files.
+    run_output_dir: str = ".runs_output"
+
 
 @lru_cache(maxsize=1)
 def _load_dotenv_once() -> None:
@@ -82,4 +85,5 @@ def get_settings() -> Settings:
         deepseek_api_key=os.getenv("DEEPSEEK_API_KEY"),
         deepseek_api_base=os.getenv("DEEPSEEK_API_BASE"),
         deepseek_model=os.getenv("DEEPSEEK_MODEL"),
+        run_output_dir=os.getenv("RUN_OUTPUT_DIR", ".runs_output"),
     )
